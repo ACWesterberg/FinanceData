@@ -161,6 +161,92 @@ def _match_tickers(text: str, keyword_map: dict[str, list[str]]) -> list[str]:
     ]
 
 
+# ── Relevance and time window ─────────────────────────────────────────────────
+# NewsAPI is a free-text search and Yahoo's per-ticker feed pads small names with
+# general market articles, so neither result is known to be about the company.
+
+# Legal forms and share-class words dropped from a company name before it is used
+# as a search phrase ("Karnov Group AB (publ)" → "Karnov Group").
+_LEGAL_WORDS = {
+    "ab", "asa", "as", "a/s", "oyj", "abp", "plc", "inc", "inc.", "corp", "corp.",
+    "ltd", "ltd.", "sa", "se", "nv", "ag", "publ", "(publ)", "ser.", "class",
+}
+
+
+def _name_phrase(name: str | None) -> str:
+    """A company name without its legal form or share class."""
+    words = [w for w in (name or "").split() if w.lower() not in _LEGAL_WORDS]
+    # A trailing single letter is a share class ("Volvo B").
+    while words and len(words[-1]) == 1:
+        words.pop()
+    return " ".join(words).replace('"', "")
+
+
+def newsapi_query(ticker: str, name: str | None = None) -> str:
+    """The NewsAPI search text for a ticker.
+
+    The bare ticker stem is an ordinary word in some language for many symbols
+    ("KAR", "MIPS"), so the company name is searched as a phrase when one is
+    known. The stem is added only when it is four letters or more, and is the
+    whole query when there is no name."""
+    stem = ticker.rsplit(".", 1)[0].split("-")[0]
+    phrase = _name_phrase(name)
+    if not phrase:
+        return stem
+    if len(stem) < 4 or phrase.lower() == stem.lower():
+        return f'"{phrase}"'
+    return f'"{phrase}" OR {stem}'
+
+
+def _relevance_keywords(tickers: list[str], names: dict[str, str] | None) -> dict[str, list[str]]:
+    """The RSS keywords plus the whole company name, which catches names made of
+    short words that the keyword map skips ("BW LPG", "Cmb.Tech")."""
+    kmap = build_keyword_map(tickers, names)
+    for ticker in tickers:
+        phrase = _name_phrase((names or {}).get(ticker)).lower()
+        if len(phrase) >= 4 and phrase not in kmap[ticker] and phrase not in _GENERIC_WORDS:
+            kmap[ticker].append(phrase)
+    return kmap
+
+
+def _relevant(articles: list[dict], keywords: list[str]) -> list[dict]:
+    """Keep the articles whose headline or summary names the company or ticker.
+    With no keywords there is nothing to check against, so all are kept."""
+    if not keywords:
+        return articles
+    kmap = {"_": keywords}
+    return [
+        a for a in articles
+        if _match_tickers(f'{a.get("headline", "")} {a.get("summary") or ""}', kmap)
+    ]
+
+
+def _parse_time(value) -> datetime | None:
+    """Parse a stored publish or fetch time (UTC when no zone is given)."""
+    if not value:
+        return None
+    text = str(value).strip().replace("Z", "+00:00")
+    for candidate in (text, text.replace(" ", "T", 1)):
+        try:
+            parsed = datetime.fromisoformat(candidate)
+        except ValueError:
+            continue
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return None
+
+
+def _within_window(articles: list[dict], max_age_hours: float) -> list[dict]:
+    """Keep the articles published within the last max_age_hours. An article with
+    no readable publish time is judged by when it was last fetched."""
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+    kept = []
+    for a in articles:
+        when = _parse_time(a.get("published_at")) or _parse_time(a.get("fetched_at"))
+        if when is not None and when >= cutoff:
+            kept.append(a)
+    return kept
+
+
 # ── RSS fetching ──────────────────────────────────────────────────────────────
 
 def fetch_rss(
@@ -256,8 +342,9 @@ def fetch_newsapi(
         resp.raise_for_status()
         articles = [
             {
-                "headline": a.get("title", "")[:500],
-                "source_url": a.get("url", "")[:500],
+                "headline": (a.get("title") or "")[:500],
+                "summary": _clean_summary(a.get("description") or ""),
+                "source_url": (a.get("url") or "")[:500],
                 "published_at": a.get("publishedAt", ""),
                 "source": a.get("source", {}).get("name", "NewsAPI"),
             }
@@ -409,7 +496,7 @@ def _looks_us(ticker: str) -> bool:
     return "." not in ticker
 
 
-def _fetch_fallback_news(ticker: str, market: str | None) -> list[dict]:
+def _fetch_fallback_news(ticker: str, market: str | None, keywords: list[str] | None = None) -> list[dict]:
     """Free per-ticker news when the primary sources (RSS/NewsAPI) are empty.
     Finnhub (US-focused) is preferred for US tickers when a key is set; yfinance is
     the universal free backstop. With an explicit market="us" Finnhub is always
@@ -420,7 +507,9 @@ def _fetch_fallback_news(ticker: str, market: str | None) -> list[dict]:
         articles = fetch_finnhub_news(ticker)
         if articles:
             return articles
-    return fetch_yfinance_news(ticker)
+    # Yahoo fills a small company's feed with general market articles; keep only
+    # those that name the company. Finnhub's are tagged to the symbol and kept.
+    return _relevant(fetch_yfinance_news(ticker), keywords or [])
 
 
 def get_news(
@@ -445,6 +534,7 @@ def get_news(
     Returns:      {ticker: [article_dicts]}
     """
     result = fetch_rss(feeds, tickers, names=names, max_age_hours=max_age_hours)
+    keyword_map = _relevance_keywords(tickers, names)
 
     def _merge(ticker: str, articles: list[dict]) -> None:
         if not articles:
@@ -468,10 +558,11 @@ def get_news(
                 for skipped in tickers[index:]:
                     _record_provider("newsapi", "rate_limited", ticker=skipped, warning="cooldown active")
                 break
-            stem = ticker.rsplit(".", 1)[0].split("-")[0]
+            query = newsapi_query(ticker, (names or {}).get(ticker))
             token = _provider_ticker.set(ticker)
             try:
-                _merge(ticker, fetch_newsapi(stem, max_age_hours=max_age_hours))
+                found = fetch_newsapi(query, max_age_hours=max_age_hours)
+                _merge(ticker, _relevant(found, keyword_map.get(ticker, [])))
             finally:
                 _provider_ticker.reset(token)
             fetched += 1
@@ -486,7 +577,7 @@ def get_news(
     if use_fallback:
         for ticker in tickers:
             if not result.get(ticker):
-                _merge(ticker, _fetch_fallback_news(ticker, market))
+                _merge(ticker, _fetch_fallback_news(ticker, market, keyword_map.get(ticker)))
 
     return result
 
@@ -535,7 +626,9 @@ def get_news_cached_with_provenance(
     """News payload with per-ticker cache, coverage, window, and failure metadata.
 
     Unlike :func:`get_news_cached`, this also returns stale cached articles when a
-    refresh raises, marking them ``stale_fallback``. Empty successful refreshes
+    refresh raises, marking them ``stale_fallback``. Those are limited to
+    ``max_age_hours`` like a live fetch, so a caller never gets older news from a
+    failed refresh than from one that worked. Empty successful refreshes
     remain distinguishable from failures and rate limiting in ``provenance``.
     """
     from .cache import get_cache
@@ -591,7 +684,7 @@ def get_news_cached_with_provenance(
                 providers = _requested_news_providers(feeds, use_newsapi, use_fallback)
             statuses = {e["status"] for e in events}
             if failure is not None:
-                old = cache.get_news(ticker, since_date="1970-01-01")
+                old = _within_window(cache.get_news(ticker, since_date="1970-01-01"), max_age_hours)
                 if old:
                     result[ticker] = old
                     state, completeness = "stale_fallback", "partial"
@@ -602,7 +695,7 @@ def get_news_cached_with_provenance(
                 if articles:
                     state, completeness = "partial_coverage", "partial"
                 else:
-                    old = cache.get_news(ticker, since_date="1970-01-01")
+                    old = _within_window(cache.get_news(ticker, since_date="1970-01-01"), max_age_hours)
                     if old and statuses & {"failure", "rate_limited"}:
                         result[ticker] = old
                         state, completeness = "stale_fallback", "partial"
